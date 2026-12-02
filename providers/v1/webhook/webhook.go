@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	esv1 "github.com/external-secrets/external-secrets/apis/externalsecrets/v1"
+	esmeta "github.com/external-secrets/external-secrets/apis/meta/v1"
 	"github.com/external-secrets/external-secrets/providers/v1/webhook/pkg/webhook"
 	"github.com/external-secrets/external-secrets/runtime/esutils"
 )
@@ -40,12 +41,17 @@ const (
 	errFailedToGetStore          = "failed to get store: %w"
 )
 
+type serviceAccountTokenFetcher func(context.Context, esmeta.ServiceAccountSelector, string) (string, error)
+
 // https://github.com/external-secrets/external-secrets/issues/644
 var _ esv1.SecretsClient = &WebHook{}
 var _ esv1.Provider = &Provider{}
 
 // Provider satisfies the provider interface.
-type Provider struct{}
+type Provider struct {
+	fetchServiceAccountToken             serviceAccountTokenFetcher
+	serviceAccountTokenFetchingIsEnabled func() bool
+}
 
 // WebHook implements the External Secrets webhook provider.
 type WebHook struct {
@@ -86,26 +92,62 @@ func (p *Provider) NewClient(ctx context.Context, store esv1.GenericStore, kube 
 	if err != nil {
 		return nil, err
 	}
+	if provider.ServiceAccountRef != nil {
+		ref := *provider.ServiceAccountRef
+		if err := esutils.ValidateReferentServiceAccountSelector(store, ref); err != nil {
+			return nil, err
+		}
+		serviceAccountNamespace := namespace
+		if ref.Namespace != nil {
+			serviceAccountNamespace = *ref.Namespace
+		}
+		token, err := whClient.wh.FetchServiceAccountToken(ctx, ref, serviceAccountNamespace, p.serviceAccountTokenFetchingIsEnabled, p.fetchServiceAccountToken)
+		if err != nil {
+			return nil, err
+		}
+		whClient.wh.RuntimeTemplateData = map[string]map[string]string{
+			"serviceAccount": {
+				"token": token,
+			},
+		}
+	}
 	return whClient, nil
 }
 
 // ValidateStore validates the provider-specific store configuration.
-func (p *Provider) ValidateStore(_ esv1.GenericStore) (admission.Warnings, error) {
+func (p *Provider) ValidateStore(store esv1.GenericStore) (admission.Warnings, error) {
+	provider, err := getWebhookProvider(store)
+	if err != nil {
+		return nil, err
+	}
+	if provider.ServiceAccountRef != nil {
+		if err := esutils.ValidateReferentServiceAccountSelector(store, *provider.ServiceAccountRef); err != nil {
+			return nil, err
+		}
+	}
 	return nil, nil
 }
 
 func getProvider(store esv1.GenericStore) (*webhook.Spec, error) {
-	spc := store.GetSpec()
-	if spc == nil || spc.Provider == nil || spc.Provider.Webhook == nil {
-		return nil, errors.New("missing store provider webhook")
+	provider, err := getWebhookProvider(store)
+	if err != nil {
+		return nil, err
 	}
 	out := webhook.Spec{}
-	d, err := json.Marshal(spc.Provider.Webhook)
+	d, err := json.Marshal(provider)
 	if err != nil {
 		return nil, err
 	}
 	err = json.Unmarshal(d, &out)
 	return &out, err
+}
+
+func getWebhookProvider(store esv1.GenericStore) (*esv1.WebhookProvider, error) {
+	spc := store.GetSpec()
+	if spc == nil || spc.Provider == nil || spc.Provider.Webhook == nil {
+		return nil, errors.New("missing store provider webhook")
+	}
+	return spc.Provider.Webhook, nil
 }
 
 // DeleteSecret deletes a secret from a remote store.

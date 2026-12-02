@@ -53,6 +53,31 @@ type Webhook struct {
 	RuntimeTemplateData map[string]map[string]string
 }
 
+func (w *Webhook) FetchServiceAccountToken(ctx context.Context, ref esmeta.ServiceAccountSelector, namespace string, isEnabled func() bool, fetchToken func(context.Context, esmeta.ServiceAccountSelector, string) (string, error)) (string, error) {
+	if isEnabled == nil {
+		isEnabled = IsServiceAccountTokenFetchingEnabled
+	}
+	if !isEnabled() {
+		return "", errors.New("serviceAccountRef requires --unsafe-allow-webhook-service-account-token-fetching")
+	}
+	key := client.ObjectKey{Name: ref.Name, Namespace: namespace}
+	serviceAccount := &corev1.ServiceAccount{}
+	if err := w.Kube.Get(ctx, key, serviceAccount); err != nil {
+		return "", fmt.Errorf("failed to get service account %q: %w", key, err)
+	}
+	if serviceAccount.Labels["external-secrets.io/type"] != "webhook" {
+		return "", fmt.Errorf("service account %q must have label %q", key, "external-secrets.io/type=webhook")
+	}
+	if fetchToken == nil {
+		fetchToken = esutils.FetchServiceAccountToken
+	}
+	token, err := fetchToken(ctx, ref, namespace)
+	if err != nil {
+		return "", fmt.Errorf("failed to fetch service account token: %w", err)
+	}
+	return token, nil
+}
+
 func (w *Webhook) getStoreSecret(ctx context.Context, ref esmeta.SecretKeySelector) (*corev1.Secret, error) {
 	ke := client.ObjectKey{
 		Name:      ref.Name,
@@ -148,6 +173,11 @@ func (w *Webhook) GetTemplateData(ctx context.Context, ref *esv1.ExternalSecretD
 	if err := w.getTemplatedSecrets(ctx, secrets, data); err != nil {
 		return nil, err
 	}
+	w.addRuntimeTemplateData(data, urlEncode)
+	return data, nil
+}
+
+func (w *Webhook) addRuntimeTemplateData(data map[string]map[string]string, urlEncode bool) {
 	for name, values := range w.RuntimeTemplateData {
 		if _, ok := data[name]; !ok {
 			data[name] = make(map[string]string)
@@ -159,7 +189,6 @@ func (w *Webhook) GetTemplateData(ctx context.Context, ref *esv1.ExternalSecretD
 			data[name][key] = value
 		}
 	}
-	return data, nil
 }
 
 // GetTemplatePushData prepares the template data for webhook push requests.
@@ -187,6 +216,7 @@ func (w *Webhook) GetTemplatePushData(ctx context.Context, ref esv1.PushSecretDa
 		return nil, err
 	}
 
+	w.addRuntimeTemplateData(data, urlEncode)
 	return data, nil
 }
 
